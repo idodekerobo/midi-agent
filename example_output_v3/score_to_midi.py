@@ -1,3 +1,6 @@
+# DEPRECATED: This script converts score.json → output.mid.
+# The new pipeline uses abc_to_midi.py (score.abc → output.mid) instead.
+# This file is kept for reference only.
 import json
 from mido import MidiFile, MidiTrack, Message, MetaMessage, bpm2tempo
 
