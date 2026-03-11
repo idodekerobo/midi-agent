@@ -1,3 +1,6 @@
+# DEPRECATED: score.json is no longer the canonical intermediate representation.
+# Use create_abc.py instead, which produces score.abc directly.
+# This file is kept for reference only.
 import json
 import numpy as np
 from scipy.stats import mode

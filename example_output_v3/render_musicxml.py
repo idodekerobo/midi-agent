@@ -1,3 +1,6 @@
+# DEPRECATED: score.musicxml is no longer generated in the pipeline.
+# The canonical intermediate representation is now score.abc (see create_abc.py).
+# This file is kept for reference only.
 import json
 import math
 

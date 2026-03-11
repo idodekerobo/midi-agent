@@ -1,0 +1,10 @@
+{
+  "summary": "Implemented ABC notation as the canonical intermediate representation for midi-agent. Added backend/midi_agent/abc_notation.py with midi_note_to_abc, abc_to_midi_note, beats_to_abc_len/abc_len_to_beats, score_to_abc, parse_abc_to_events, and abc_to_midi; replaced score.json + score.musicxml with score.abc in the pipeline; added example_output_v3/create_abc.py and abc_to_midi.py; updated the FastAPI agent system prompt; added 77 passing pytest tests in backend/tests/; and created a root README.md. Key decision: L:1/16 is fixed as the default unit so all durations are integer multipliers, simplifying both the emitter and parser.",
+  "how_to_test": "cd backend && python -m pytest tests/ -v   # runs 77 tests covering pitch mapping, length encoding, score_to_abc, ABC parsing, and a score→ABC→MIDI roundtrip. To run the example pipeline manually: cd example_output_v3 && python analyze_audio.py && python create_abc.py && python abc_to_midi.py",
+  "follow_ups": [
+    "Add velocity preservation through the ABC round-trip (currently abc_to_midi uses a fixed velocity; velocities are only present in score.json/analysis stage).",
+    "Support L:1/8 or other default note units for non-4/4 time signatures.",
+    "Add example score.abc file in example_output_v3/ for reference (requires running the full pipeline against uploaded_audio.mp3).",
+    "Wire the midi_agent package into the SKILLS.md so the agent can import it more reliably."
+  ]
+}

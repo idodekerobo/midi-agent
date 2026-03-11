@@ -12,3 +12,8 @@ dependencies = [
     "python-dotenv>=1.2.1",
     "uvicorn>=0.40.0",
 ]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0.0",
+]
