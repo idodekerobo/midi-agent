@@ -1,20 +1,17 @@
-# Create `score.json` (melody) → MusicXML + MIDI (librosa + mido)
+# Create `analysis.json` (audio features) → `score.abc` (ABC notation) → `output.mid`
 
 ## Goal
 
 From `uploaded_audio.mp3`, produce these files in the working directory:
 - `analysis.json` (measured audio features)
-- `score.json` (monophonic melody in beats)
-- `score.musicxml` (deterministic notation rendering)
-- `output.mid` (deterministic playback rendering)
+- `score.abc` (monophonic melody in ABC notation — canonical intermediate)
+- `output.mid` (deterministic MIDI rendering from score.abc)
 
 ## Constraints (must follow)
 - Output **monophonic melody** only (no overlapping notes).
-- `score.json` must be valid JSON (no prose/markdown).
-- Use `ticks_per_beat = 480`.
 - Use `time_signature = 4/4` unless there is strong evidence otherwise.
 - Quantize to `1/16` grid (beats) and avoid tuplets.
-- Do not allow a note to cross a measure boundary. If it would, split it.
+- Do not create `score.json` or `score.musicxml`; the canonical intermediate is `score.abc`.
 
 ---
 
@@ -90,215 +87,166 @@ if __name__ == "__main__":
 
 ---
 
-## Step 2: Write `score.json` (monophonic melody)
+## Step 2: Write `score.abc` (monophonic melody in ABC notation)
 
-Use `analysis.json` + audio to produce `score.json` following this schema:
+Use `analysis.json` + audio to produce `score.abc`.
 
-```json
-{
-  "version": "0.1",
-  "title": "optional",
-  "tempo_bpm": 68,
-  "time_signature": { "beats": 4, "beat_type": 4 },
-  "ticks_per_beat": 480,
-  "quantization": { "grid": "1/16", "swing": 0.0 },
-  "key_signature": { "fifths": 0, "mode": "major" },
-  "melody": [
-    { "start_beat": 0.0, "duration_beats": 0.5, "midi_note": 71, "velocity": 85 }
-  ]
-}
+### ABC notation rules (L:1/16 unit)
+
+**Header** (must appear exactly like this):
+```
+X:1
+T:Transcription
+M:4/4
+L:1/16
+Q:1/4=<tempo_bpm>
+K:C
 ```
 
-Rules:
-- Notes are sorted by `start_beat`.
-- No overlap: for consecutive notes A and B, `A.start_beat + A.duration_beats <= B.start_beat`.
-- `midi_note` integer in `[0..127]`. Use `midi_note=0` only for explicit rests (prefer leaving gaps).
-- `velocity` integer in `[1..127]`.
-- Quantize `start_beat` and `duration_beats` to the `1/16` grid.
-- Use `onset_times_seconds` for candidate boundaries; choose a stable pitch per segment from `pyin_midi_float` where `pyin_voiced_flag` is true (median/mode).
-- Map `rms` to velocity (e.g., normalize to 55–105). Avoid constant velocity for every note.
-- Remove very short notes (noise), e.g. anything shorter than 1/16 or ~0.10s equivalent.
+**Pitch encoding** (L:1/16):
+| Pitch | Example | MIDI |
+|-------|---------|------|
+| Octave 4 | `C D E F G A B` | 60–71 |
+| Octave 5 | `c d e f g a b` | 72–83 |
+| Octave 3 | `C, D, E,` | 48–59 |
+| Octave 6 | `c' d' e'` | 84–95 |
+| Sharp | `^C ^D ^F ^G ^A` | +1 semitone |
+| Flat  | `_D _E _G _A _B` | -1 semitone |
 
----
+**Duration multipliers** (L:1/16 = 1 unit = 1/16 note = 0.25 beats):
+| Beats | Units | ABC token (example) |
+|-------|-------|---------------------|
+| 0.25  | 1     | `C`  (no suffix)    |
+| 0.5   | 2     | `C2`                |
+| 0.75  | 3     | `C3` (dotted 1/8)   |
+| 1.0   | 4     | `C4`                |
+| 2.0   | 8     | `C8`                |
+| 4.0   | 16    | `C16`               |
 
-## Step 3: Render `score.musicxml` deterministically from `score.json`
+**Rests**: Use `z` with the same duration rules: `z`, `z2`, `z4`, etc.
 
-Write `render_musicxml.py` that reads `score.json` and writes `score.musicxml`.
+### Scoring rules
+- Use `onset_times_seconds` as candidate note boundaries.
+- For each onset segment, choose pitch from `pyin_midi_float` where `pyin_voiced_flag` is True (median/mode).
+- Map `rms` to relative loudness but encode only pitch + duration in ABC (velocity is fixed at 64).
+- Remove very short notes (< 1/16 note ≈ 0.10 s at 120 BPM).
+- No note may overlap the next; leave gaps as rests.
 
-Requirements:
-- MusicXML `divisions` must equal `ticks_per_beat` (480).
-- Measure length (in divisions): `beats * divisions` (4 * 480 = 1920).
-- Fill gaps with `<rest/>` notes so each measure sums to exactly 1920 divisions.
-- Convert `midi_note` to MusicXML `<step>`, optional `<alter>`, `<octave>`.
-- Support durations in multiples of 120 divisions (1/16 grid). Support dotted notes:
-  - 360 = dotted eighth (`<type>eighth</type><dot/>`)
-  - 720 = dotted quarter
-  - 1440 = dotted half
-
-Template:
+Template (`create_score_abc.py`):
 
 ```python
 import json
-from dataclasses import dataclass
+import numpy as np
 
-SCORE_PATH = "score.json"
-OUT_PATH = "score.musicxml"
+ANALYSIS_PATH = "analysis.json"
+OUT_PATH = "score.abc"
 
-DIVISIONS = 480  # must match score.json ticks_per_beat
+GRID = 1 / 16  # quantization in beats
 
-PITCH_CLASS_TO_STEP_ALTER = {
-    0: ("C", 0),  1: ("C", 1),
-    2: ("D", 0),  3: ("D", 1),
-    4: ("E", 0),
-    5: ("F", 0),  6: ("F", 1),
-    7: ("G", 0),  8: ("G", 1),
-    9: ("A", 0), 10: ("A", 1),
-    11: ("B", 0),
-}
+def quantize(value, grid):
+    return round(value / grid) * grid
 
-def midi_to_pitch(midi_note: int):
-    octave = (midi_note // 12) - 1
+def seconds_to_beats(t_sec, tempo_bpm):
+    return t_sec * (tempo_bpm / 60.0)
+
+def duration_to_abc_mult(duration_beats):
+    """Return integer multiplier string for L:1/16."""
+    units = max(1, round(duration_beats * 4))  # 4 units per beat
+    return "" if units == 1 else str(units)
+
+def midi_to_abc_pitch(midi_note):
+    """Convert integer MIDI note to ABC pitch string."""
+    PC = ['C', '^C', 'D', '^D', 'E', 'F', '^F', 'G', '^G', 'A', '^A', 'B']
     pc = midi_note % 12
-    step, alter = PITCH_CLASS_TO_STEP_ALTER[pc]
-    return step, alter, octave
-
-def duration_to_type_and_dots(duration_div: int):
-    # returns (type_str, dots_count) or (None, 0)
-    base = {
-        120: ("16th", 0),
-        240: ("eighth", 0),
-        480: ("quarter", 0),
-        960: ("half", 0),
-        1920: ("whole", 0),
-        360: ("eighth", 1),
-        720: ("quarter", 1),
-        1440: ("half", 1),
-    }
-    return base.get(duration_div, (None, 0))
-
-def xml_escape(s: str) -> str:
-    return (
-        s.replace("&", "&amp;")
-         .replace("<", "&lt;")
-         .replace(">", "&gt;")
-         .replace("\"", "&quot;")
-         .replace("'", "&apos;")
-    )
+    octave = midi_note // 12 - 1
+    name = PC[pc]
+    def lower(n):
+        return ('^' + n[1:].lower()) if n.startswith('^') else n.lower()
+    if octave == 4:
+        return name
+    if octave == 5:
+        return lower(name)
+    if octave > 5:
+        return lower(name) + "'" * (octave - 5)
+    if octave == 3:
+        return name + ","
+    return name + "," * (4 - octave)
 
 def main():
-    with open(SCORE_PATH, "r") as f:
-        score = json.load(f)
+    with open(ANALYSIS_PATH) as f:
+        analysis = json.load(f)
 
-    beats = int(score["time_signature"]["beats"])
-    beat_type = int(score["time_signature"]["beat_type"])
-    divisions = int(score["ticks_per_beat"])
-    assert divisions == DIVISIONS
+    tempo_bpm = float(analysis["tempo_bpm"])
+    onset_times = np.array(analysis["onset_times_seconds"])
+    pyin_midi = np.array(analysis["pyin_midi_float"])
+    voiced = np.array(analysis["pyin_voiced_flag"])
+    rms_times = np.array(analysis["rms_times_seconds"])
+    duration_sec = float(analysis["duration_seconds"])
 
-    measure_div = beats * divisions
-    title = score.get("title") or "Transcription"
-    fifths = int(score.get("key_signature", {}).get("fifths", 0))
+    # Build segments from onsets
+    boundaries = list(onset_times)
+    if not boundaries or boundaries[0] > 0.1:
+        boundaries.insert(0, 0.0)
+    boundaries.append(duration_sec)
 
-    melody = list(score["melody"])
-    melody.sort(key=lambda n: n["start_beat"])
+    notes = []
+    for i in range(len(boundaries) - 1):
+        t_start = boundaries[i]
+        t_end = min(boundaries[i + 1], duration_sec)
+        if t_end - t_start < 0.05:
+            continue
 
-    # Build a timeline of segments (rests + notes) in divisions
-    events = []
-    for n in melody:
-        start_div = int(round(float(n["start_beat"]) * divisions))
-        dur_div = int(round(float(n["duration_beats"]) * divisions))
-        events.append((start_div, dur_div, int(n["midi_note"])))
+        # Find voiced frames in this segment
+        mask = (rms_times >= t_start) & (rms_times < t_end) & voiced
+        if not np.any(mask):
+            continue
 
-    total_end = 0
-    if events:
-        total_end = max(s + d for (s, d, _) in events)
+        midi_vals = pyin_midi[mask]
+        midi_vals = midi_vals[midi_vals > 0]
+        if len(midi_vals) == 0:
+            continue
+        midi_note = int(round(float(np.median(midi_vals))))
+        if not (21 <= midi_note <= 108):
+            continue
 
-    # Round total length up to full measures
-    if total_end % measure_div != 0:
-        total_end = ((total_end // measure_div) + 1) * measure_div
+        start_beat = quantize(seconds_to_beats(t_start, tempo_bpm), GRID)
+        dur_beats = quantize(seconds_to_beats(t_end - t_start, tempo_bpm), GRID)
+        dur_beats = max(GRID, dur_beats)
 
-    # Create per-measure content
-    measures = []
-    idx = 0
-    for measure_start in range(0, total_end, measure_div):
-        measure_end = measure_start + measure_div
-        cursor = measure_start
-        parts = []
+        notes.append((start_beat, dur_beats, midi_note))
 
-        while idx < len(events) and events[idx][0] < measure_end:
-            start_div, dur_div, midi_note = events[idx]
-            if start_div < measure_start:
-                # should not happen if score.json splits notes at measure boundaries
-                start_div = measure_start
-            if start_div > cursor:
-                # rest gap
-                parts.append(("rest", start_div - cursor, None))
-                cursor = start_div
+    # Enforce monophonic (no overlap)
+    clean = []
+    cursor = 0.0
+    for start, dur, midi in notes:
+        start = max(start, cursor)
+        if dur <= 0:
+            continue
+        clean.append((start, dur, midi))
+        cursor = start + dur
 
-            end_div = min(start_div + dur_div, measure_end)
-            note_dur = end_div - start_div
-            parts.append(("note", note_dur, midi_note))
-            cursor = end_div
-            idx += 1
+    # Build ABC tokens
+    tokens = []
+    pos = 0.0
+    for start, dur, midi in clean:
+        if start > pos + 1e-6:
+            rest_mult = duration_to_abc_mult(start - pos)
+            tokens.append("z" + rest_mult)
+        tokens.append(midi_to_abc_pitch(midi) + duration_to_abc_mult(dur))
+        pos = start + dur
 
-        if cursor < measure_end:
-            parts.append(("rest", measure_end - cursor, None))
-
-        measures.append(parts)
-
-    # Render MusicXML
-    lines = []
-    lines.append('<?xml version="1.0" encoding="UTF-8"?>')
-    lines.append('<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">')
-    lines.append('<score-partwise version="4.0">')
-    lines.append(f"  <movement-title>{xml_escape(title)}</movement-title>")
-    lines.append("  <part-list>")
-    lines.append('    <score-part id="P1"><part-name>Piano</part-name></score-part>')
-    lines.append("  </part-list>")
-    lines.append('  <part id="P1">')
-
-    for i, parts in enumerate(measures, start=1):
-        lines.append(f'    <measure number="{i}">')
-        if i == 1:
-            lines.append("      <attributes>")
-            lines.append(f"        <divisions>{divisions}</divisions>")
-            lines.append("        <key>")
-            lines.append(f"          <fifths>{fifths}</fifths>")
-            lines.append("        </key>")
-            lines.append("        <time>")
-            lines.append(f"          <beats>{beats}</beats>")
-            lines.append(f"          <beat-type>{beat_type}</beat-type>")
-            lines.append("        </time>")
-            lines.append("        <clef><sign>G</sign><line>2</line></clef>")
-            lines.append("      </attributes>")
-
-        for kind, dur_div, midi_note in parts:
-            type_str, dots = duration_to_type_and_dots(dur_div)
-            lines.append("      <note>")
-            if kind == "rest":
-                lines.append("        <rest/>")
-            else:
-                step, alter, octave = midi_to_pitch(int(midi_note))
-                lines.append("        <pitch>")
-                lines.append(f"          <step>{step}</step>")
-                if alter != 0:
-                    lines.append(f"          <alter>{alter}</alter>")
-                lines.append(f"          <octave>{octave}</octave>")
-                lines.append("        </pitch>")
-            lines.append(f"        <duration>{dur_div}</duration>")
-            if type_str is not None:
-                lines.append(f"        <type>{type_str}</type>")
-                for _ in range(dots):
-                    lines.append("        <dot/>")
-            lines.append("      </note>")
-
-        lines.append("    </measure>")
-
-    lines.append("  </part>")
-    lines.append("</score-partwise>")
+    abc = "\n".join([
+        "X:1",
+        "T:Transcription",
+        "M:4/4",
+        "L:1/16",
+        f"Q:1/4={int(round(tempo_bpm))}",
+        "K:C",
+        " ".join(tokens),
+    ])
 
     with open(OUT_PATH, "w") as f:
-        f.write("\n".join(lines))
-
+        f.write(abc)
     print(f"Wrote {OUT_PATH}")
 
 if __name__ == "__main__":
@@ -307,64 +255,30 @@ if __name__ == "__main__":
 
 ---
 
-## Step 4: Render `output.mid` deterministically from `score.json` (Mido)
+## Step 3: Render `output.mid` from `score.abc`
 
-Write `score_to_midi.py` that reads `score.json` and writes `output.mid`.
+Use the `abc_utils` module from the backend to convert `score.abc` to `output.mid`.
 
-Instrument:
-- Use General MIDI `program_change` with `program=0` (Acoustic Grand Piano) on channel 0.
-
-Template:
+Write `abc_to_midi.py`:
 
 ```python
-import json
-from mido import MidiFile, MidiTrack, Message, MetaMessage, bpm2tempo
+import sys
+sys.path.insert(0, '..')  # expose backend/abc_utils.py
+from abc_utils import abc_to_midi
 
-SCORE_PATH = "score.json"
-OUT_PATH = "output.mid"
+with open('score.abc') as f:
+    abc_text = f.read()
 
-def main():
-    with open(SCORE_PATH, "r") as f:
-        score = json.load(f)
-
-    tempo_bpm = float(score["tempo_bpm"])
-    beats = int(score["time_signature"]["beats"])
-    beat_type = int(score["time_signature"]["beat_type"])
-    tpq = int(score["ticks_per_beat"])
-
-    mid = MidiFile(ticks_per_beat=tpq)
-    track = MidiTrack()
-    mid.tracks.append(track)
-
-    track.append(MetaMessage("set_tempo", tempo=bpm2tempo(tempo_bpm), time=0))
-    track.append(MetaMessage("time_signature", numerator=beats, denominator=beat_type, time=0))
-    track.append(Message("program_change", program=0, channel=0, time=0))
-
-    events = []
-    for n in sorted(score["melody"], key=lambda x: x["start_beat"]):
-        midi_note = int(n["midi_note"])
-        if midi_note <= 0:
-            continue
-        start_tick = int(round(float(n["start_beat"]) * tpq))
-        dur_tick = int(round(float(n["duration_beats"]) * tpq))
-        end_tick = start_tick + max(1, dur_tick)
-        vel = int(n.get("velocity", 80))
-        vel = max(1, min(127, vel))
-
-        events.append((start_tick, Message("note_on", note=midi_note, velocity=vel, channel=0)))
-        events.append((end_tick, Message("note_off", note=midi_note, velocity=0, channel=0)))
-
-    events.sort(key=lambda x: x[0])
-
-    last = 0
-    for t, msg in events:
-        msg.time = max(0, t - last)
-        track.append(msg)
-        last = t
-
-    mid.save(OUT_PATH)
-    print(f"Wrote {OUT_PATH}")
-
-if __name__ == "__main__":
-    main()
+abc_to_midi(abc_text, 'output.mid', ticks_per_beat=480)
+print("Wrote output.mid")
 ```
+
+Run with:
+```
+python abc_to_midi.py
+```
+
+This sets:
+- Tempo from the Q: header line
+- Instrument: program=0 (Acoustic Grand Piano) on channel 0
+- ticks_per_beat=480
