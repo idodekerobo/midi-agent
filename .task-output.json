@@ -1,0 +1,9 @@
+{
+  "pr_url": "",
+  "summary": [
+    "Built a 3-panel single-page ABC Music Editor in frontend/ (Next.js + TypeScript + Tailwind): left panel for audio/ABC file inputs and Analyze/Render buttons, center panel with a CodeMirror v6 editor plus live validation checklist (required headers X,T,M,L,Q,K and note detection), and right panel with Web Audio API MIDI playback (play/pause/stop/download).",
+    "Implemented mock mode: when the FastAPI backend (localhost:8000) is unavailable, both 'Analyze to ABC' and 'Render MIDI' show copyable CLI instructions and let the user paste/upload the results — no new backend services required.",
+    "Added 21 passing tests (17 unit tests for abcValidation.ts covering header detection, note detection, and validation edge cases; 4 smoke tests for page rendering with mocked CodeMirror/@tonejs/midi); build passes cleanly. Cherry-picked backend abc_utils.py from pm-agent/7a3d359a."
+  ],
+  "tests": "cd frontend && npm test  (runs Jest; 21 tests across 2 suites: src/__tests__/abcValidation.test.ts and src/__tests__/smoke.test.tsx)"
+}
