@@ -189,6 +189,11 @@ class ChatRequest(BaseModel):
     file_data: str | None = None
     media_type: str | None = "audio/mpeg"
 
+@app.on_event("startup")
+async def startup_event():
+    print("Starting up the MIDI Agent")
+
+
 @app.get("/")
 async def root():
     return {"message": "hello from fast api"}
